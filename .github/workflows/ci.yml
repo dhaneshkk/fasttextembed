@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FTE_REQUIRE_MODEL: "1" # a missing model fails the tests instead of skipping them
+
+jobs:
+  engine:
+    name: engine (${{ matrix.os }}, ${{ matrix.cc }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, cc: gcc }
+          - { os: ubuntu-latest, cc: clang }
+          - { os: ubuntu-24.04-arm, cc: gcc }
+          - { os: macos-14, cc: clang }
+    steps:
+      - uses: actions/checkout@v4
+      - run: tools/fetch_model.sh
+      - run: cmake -S . -B build && cmake --build build
+        env: { CC: "${{ matrix.cc }}" }
+      - run: ctest --test-dir build --output-on-failure
+
+  sanitizers:
+    name: sanitizers (${{ matrix.san }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        san: ["address,undefined", "thread"]
+    steps:
+      - uses: actions/checkout@v4
+      - run: tools/fetch_model.sh
+      - run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_FLAGS="-O1 -g -fsanitize=${{ matrix.san }} -fno-sanitize-recover=undefined"
+          cmake --build build
+      - run: |
+          sudo sysctl vm.mmap_rnd_bits=28   # ThreadSanitizer needs less address randomization
+          ctest --test-dir build --output-on-failure
+        env: { TSAN_OPTIONS: "die_after_fork=0" }
+
+  old-arm:
+    name: Armv8.0 without fp16 (Cortex-A72, emulated)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: tools/fetch_model.sh
+      - run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu qemu-user
+      - run: |
+          cmake -S . -B build -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc -DCMAKE_EXE_LINKER_FLAGS=-static -DFTE_SHARED=OFF
+          cmake --build build
+          for t in kernels tokenizer e2e; do qemu-aarch64 -cpu cortex-a72 build/test_$t; done
+
+  tokenizer-parity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install tokenizers==0.23.3 && python tools/check_tokenizer.py
+
+  bindings:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: tools/sync_vendor.sh --check
+      - run: tools/fetch_model.sh
+      - run: echo "FTE_MODEL_DIR=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Python
+        run: bash bindings/python/vendor.sh && pip install ./bindings/python && python bindings/python/test_binding.py
+      - uses: actions/setup-go@v5
+        with: { go-version: stable }
+      - name: Go
+        run: go vet . && go test .
+        working-directory: bindings/go
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Rust
+        run: cargo test
+        working-directory: bindings/rust
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - uses: mymindstorm/setup-emsdk@v14
+      - name: Node (WASM, then native addon)
+        run: |
+          bash build.sh && FTE_BACKEND=wasm node test.js
+          npx --yes node-gyp rebuild -C native && FTE_BACKEND=native node test.js
+        working-directory: bindings/js

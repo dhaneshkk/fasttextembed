@@ -81,7 +81,7 @@ Author: **Cemsina Guzel**
 
 ## ⚡ One tiny engine, every language
 
-`fasttextembed` is a ~50 KB C core with **no runtime dependencies** — so it drops into any stack with
+`fasttextembed` is a small C core (under 200 KB compiled) with **no runtime dependencies** — so it drops into any stack with
 near-native speed and ~90 MB of RAM (vs the 400 MB–1.3 GB and gigabytes of dependencies the
 PyTorch/ONNX tools pull in). Use it from:
 
@@ -136,14 +136,27 @@ const m = await TextEmbedding.create();
 const vecs = m.embed(["hello world", "fast"]);
 ```
 
-Each binding sets the model location via `FTE_MODEL_DIR` / `FTE_MODEL_URL` env vars, same as the core.
+Each binding finds the model via the `FTE_MODEL_DIR` (local files) or `FTE_MODEL_URL` (download location)
+env vars. Downloads from the default release are verified against a built-in SHA-256 and moved into the
+cache only when complete.
+
+**Threads.** One model can be shared by any number of threads or goroutines, in every binding. Load it once.
+
+**Errors.** Python and Node raise. In Rust and Go, `embed` / `Embed` panic if the engine fails (e.g. out of
+memory); use `try_embed` / `TryEmbed` to get an error value instead.
 
 ---
 
 ## Benchmark: top embedding tools, same model, same corpus
 
 All tools run **`BAAI/bge-small-en-v1.5`** on **CPU** over the same 200-sentence corpus (`corpus.txt`),
-each measured **in its own process** (so memory and speed are isolated, not shared). Three metrics:
+each measured **in its own process** (so memory and speed are isolated, not shared).
+
+> **Read these with care.** They were measured by the original author on v1.0, before the changes in this
+> fork, and the corpus sentences are only 4–7 words long. They say nothing about longer texts; see
+> [Longer documents](#longer-documents).
+
+Three metrics:
 
 - **Throughput** — docs/sec embedding the whole corpus as a batch (uses all cores).
 - **Latency** — p50 time to embed a single document (the online/query case).
@@ -182,10 +195,22 @@ each measured **in its own process** (so memory and speed are isolated, not shar
 > **fasttextembed has the highest throughput, the lowest latency, and the lowest RAM of all five tools
 > on all three machines.** It does it with **~5–14× less RAM** and **~8–20× lower single-doc latency**
 > than the PyTorch tools, and **~1.4–2.3× the throughput of ONNX Runtime** everywhere. On Apple Silicon
-> it even edges out PyTorch's Accelerate-BLAS batch throughput. (x86 needs an AVX2-capable CPU, i.e.
+> it even edges out PyTorch's Accelerate-BLAS batch throughput. (On x86 this needs an AVX2-capable CPU, i.e.
 > essentially every cloud instance since ~2015.)
 
 ![Benchmark comparison](assets/benchmark.png)
+
+### Longer documents
+
+This fork's engine against v1.0, one document at a time, on a 2-vCPU Intel Xeon (2.1 GHz, AVX2), p50. The gain
+comes from attention, which was a scalar loop on one thread and is now vectorized and multi-threaded.
+Other tools were not part of this measurement.
+
+| Document       | v1.0 (ms) | this fork (ms) |
+| -------------- | --------: | -------------: |
+| ~8 tokens      |       7.2 |            7.0 |
+| ~128 tokens    |       311 |             73 |
+| ~512 tokens    |      2142 |            237 |
 
 ### Reading the results
 
@@ -209,7 +234,7 @@ That generality is overhead. If you only ever run **one** model, almost everythi
 What this buys us:
 
 1. **An offline converter** (`tools/convert.py`, runs once) turns the shipped `model_optimized.onnx` into a flat, `mmap`-able weight file (`model.fte`). The runtime just memory-maps it — no parsing at startup.
-2. **Hand-written SIMD kernels specialized to this model's fixed shapes** — NEON on ARM, AVX2+F16C on x86 — fp16 weights, register-blocked matmul, fp16 accumulation matching ONNX Runtime's own arithmetic.
+2. **Hand-written SIMD kernels specialized to this model's fixed shapes** — NEON on ARM, AVX2+F16C on x86, picked at run time — fp16 weights, register-blocked matmul, fp16 accumulation matching ONNX Runtime's own arithmetic.
 3. **Two parallelism modes, chosen per call:** one document per core for bulk throughput, or one document split across cores for low single-query latency — backed by a custom spin-then-block, work-stealing thread pool.
 4. **Everything vectorized**, including the "boring" parts (LayerNorm, GELU, bias-add) that general engines vectorize but naive reimplementations leave scalar. _This turned out to be the single biggest win_ (see below).
 
@@ -219,7 +244,7 @@ The result is the **same embeddings** — cosine ≥ 0.9998 vs ONNX Runtime, and
 
 ```
 text
- → WordPiece tokenizer (pure C)
+ → WordPiece tokenizer (pure C, full Unicode)
  → embeddings (word + position + token-type) + LayerNorm
  → 12 × BERT encoder layer:
        fused QKV → multi-head attention → dense → SkipLayerNorm
@@ -233,12 +258,14 @@ Everything is specialized to the frozen architecture: 384 hidden, 12 layers, 12 
 
 ## Build & use
 
-The model is **bundled in the repo** (`model.fte`, `vocab.tsv`) — no Python, no `fastembed`,
-no download, no conversion step. You need only a C compiler and CMake:
+The model is in the repo as a **Git LFS** file. Without LFS, a clone only has a small pointer file;
+`tools/fetch_model.sh` replaces it with the real weights and verifies them. Then you need only a C compiler
+and CMake:
 
 ```bash
+tools/fetch_model.sh               # only if you cloned without Git LFS
 cmake -S . -B build && cmake --build build
-ctest --test-dir build             # parity + unit tests (run against bundled golden vectors)
+ctest --test-dir build             # tests that need the model show as "Skipped" without it
 
 # embed text (one doc per stdin line -> 384 floats per line)
 echo "hello world" | ./build/fte_cli
@@ -259,9 +286,13 @@ python tools/convert.py            # rewrites model.fte, vocab.tsv, tests/data/g
 
 **Build modes:**
 
-- default: fp16 accumulation, matches ONNX Runtime (cosine ~0.9998), fastest.
-- `-DFTE_FP32_ACCUM`: fp32 accumulation, bit-exact (cosine 0.99999).
-- `FTE_THREADS=N` env var overrides the intra-doc thread count.
+- default: fp16 accumulation on ARM CPUs with fp16 arithmetic (cosine ≥ 0.9999 on the golden set), fp32 everywhere else.
+- `-DFTE_FP32_ACCUM`: fp32 accumulation on every CPU (cosine ≥ 0.999999 on the golden set).
+- `FTE_THREADS=N` env var overrides the intra-doc thread count (never more than the CPUs available to the
+  process; affinity masks and container CPU limits are respected).
+- `FTE_ISA=scalar|avx2|neon|neon+fp16` forces an instruction set, for testing.
+
+After changing `src/` or `include/`, run `tools/sync_vendor.sh` to update the copies in the Go and JS bindings.
 
 ## Reproduce the benchmark
 
@@ -275,11 +306,16 @@ python tools/plot_results.py                   # regenerate assets/benchmark.png
 ## Status & honest caveats
 
 - ✅ **Fastest of all five tools** — highest throughput, lowest latency, and lowest RAM — on **Apple Silicon, ARM Linux, and x86 AMD**. ~1.4–2.3× ONNX Runtime throughput everywhere.
-- ✅ **SIMD on every arch**: NEON (+fp16) on ARM, AVX2+F16C on x86. x86 needs an AVX2-capable CPU (≈every cloud instance since ~2015); older x86 falls back to a correct scalar path.
+- ✅ **SIMD on every arch**: NEON (+fp16) on ARM, AVX2+F16C on x86. The choice is made at run time, so one binary works on every x86-64 and arm64 CPU. Without AVX2 a scalar path takes over: correct, but about 10× slower.
 - ✅ **Released — v1.0.1 is live on all four registries**: [PyPI](https://pypi.org/project/fasttextembed/) (`pip install fasttextembed`), [npm](https://www.npmjs.com/package/fasttextembed) (`npm install fasttextembed`), [crates.io](https://crates.io/crates/fasttextembed) (`cargo add fasttextembed`), and Go (`go get github.com/cemsina/fasttextembed/bindings/go`) — all returning matching 384-dim vectors.
-- ✅ **Prebuilt pip wheels** for manylinux (x86_64 + aarch64) and macOS (arm64) — no compiler needed. Built in CI with a portable per-arch SIMD baseline.
+- ✅ **Prebuilt pip wheels** for manylinux (x86_64 + aarch64) and macOS (arm64) — no compiler needed. 
 - ✅ **JS: WASM + optional native addon** — the npm package runs in Node and the browser; `npm run build:native` enables the ~2× faster N-API path on Node.
 - ⚠️ **No Windows wheels yet** — the engine uses POSIX threads + GCC/Clang SIMD flags; an MSVC port is the remaining packaging work. (A single-threaded fallback exists but is unverified.)
+- ✅ **Unicode text** is tokenized exactly like Hugging Face's BERT tokenizer (checked on every code point by
+  `tools/check_tokenizer.py`), with one deliberate difference: `[SEP]`, `[CLS]` etc. inside a document are
+  treated as plain text, so documents cannot inject control tokens.
+- ⚠️ **The model is English-only.** Arabic, Tamil, Chinese and other scripts are now tokenized correctly, but
+  bge-small-en was not trained on them, so don't expect good search quality.
 - Scope is deliberately **one model, text only**. That constraint is the whole point.
 
 ## Bundled model
