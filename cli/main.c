@@ -1,3 +1,6 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE   /* getline, strdup, clock_gettime */
+#endif
 #include "fte/fte.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,13 +33,15 @@ int main(int argc, char **argv) {
         /* load corpus */
         size_t cap = 1024, n = 0;
         char **docs = malloc(cap * sizeof(char *));
-        char line[8192];
-        while (fgets(line, sizeof line, stdin)) {
+        char *line = NULL;
+        size_t lcap = 0;
+        while (getline(&line, &lcap, stdin) >= 0) {
             line[strcspn(line, "\n")] = 0;
             if (line[0] == 0) continue;
             if (n == cap) { cap *= 2; docs = realloc(docs, cap * sizeof(char *)); }
             docs[n++] = strdup(line);
         }
+        free(line);
         if (n == 0) { fprintf(stderr, "no input docs\n"); return 1; }
 
         float *out = malloc(n * FTE_DIM * sizeof(float));
@@ -49,7 +54,7 @@ int main(int argc, char **argv) {
         double elapsed = now_ms() - t0;
         size_t total = n * (size_t)iters;
 
-        /* single-thread per-doc latency distribution */
+        /* per-doc latency distribution (one caller, intra-document thread pool) */
         float v[FTE_DIM];
         double *lat = malloc(n * sizeof(double));
         for (size_t i = 0; i < n; i++) {
@@ -59,10 +64,10 @@ int main(int argc, char **argv) {
         }
         qsort(lat, n, sizeof(double), cmp_d);
 
-        printf("fasttextembed: docs=%zu iters=%d threads=%s\n",
-               n, iters, threads ? argv[3] : "auto");
+        printf("fasttextembed: isa=%s docs=%zu iters=%d threads=%s\n",
+               fte_isa(), n, iters, threads ? argv[3] : "auto");
         printf("  throughput: %.1f docs/sec  (threaded batch)\n", total / (elapsed / 1000.0));
-        printf("  latency ms (1 thread): p50=%.3f p95=%.3f p99=%.3f max=%.3f\n",
+        printf("  latency ms (one doc at a time): p50=%.3f p95=%.3f p99=%.3f max=%.3f\n",
                lat[n / 2], lat[(size_t)(n * 0.95)], lat[(size_t)(n * 0.99)], lat[n - 1]);
         for (size_t i = 0; i < n; i++) free(docs[i]);
         free(docs);
@@ -72,13 +77,16 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    char line[8192];
-    while (fgets(line, sizeof line, stdin)) {
+    char *line = NULL;
+    size_t lcap = 0;
+    int bad = 0;
+    while (getline(&line, &lcap, stdin) >= 0) {
         line[strcspn(line, "\n")] = 0;
         float v[FTE_DIM];
-        if (fte_embed(m, line, v)) { fprintf(stderr, "embed failed\n"); continue; }
+        if (fte_embed(m, line, v)) { fprintf(stderr, "embed failed\n"); bad = 1; continue; }
         for (int d = 0; d < FTE_DIM; d++) printf("%.6f%c", v[d], d + 1 < FTE_DIM ? ' ' : '\n');
     }
+    free(line);
     fte_free(m);
-    return 0;
+    return bad;
 }
