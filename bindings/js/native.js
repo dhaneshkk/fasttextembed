@@ -29,7 +29,6 @@ class TextEmbedding {
   }
 
   embed(texts) {
-    if (texts.length === 0) return [];
     return addon.embedBatch(this._h, texts).map((a) => Array.from(a));
   }
 

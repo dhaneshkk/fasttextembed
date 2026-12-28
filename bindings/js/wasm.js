@@ -3,6 +3,12 @@
 const createFTE = require("./wasm/fte.js");
 
 const DIM = 384;
+// The C API is NUL-terminated and the BERT normalizer drops U+0000, so drop it here.
+const clean = (t) => {
+  if (typeof t !== "string") throw new TypeError("fasttextembed: text must be a string");
+  return t.includes("\0") ? t.replace(/\0/g, "") : t;
+};
+
 const ERRORS = { 1: "io error", 2: "bad format", 3: "arch mismatch", 4: "out of memory", 5: "bad input" };
 
 class TextEmbedding {
@@ -33,43 +39,39 @@ class TextEmbedding {
   }
 
   embedOne(text) {
-    const M = this._m;
-    const out = M._malloc(DIM * 4);
-    const rc = M.ccall("fte_embed", "number", ["number", "string", "number"], [this._h, text, out]);
-    if (rc !== 0) { M._free(out); throw new Error("fte_embed failed: " + (ERRORS[rc] || rc)); }
-    const v = new Array(DIM);
-    for (let i = 0; i < DIM; i++) v[i] = M.getValue(out + i * 4, "float");
-    M._free(out);
-    return v;
+    return this.embed([text])[0];
   }
 
   embed(texts) {
+    if (!this._h) throw new Error("fasttextembed: the model was freed");
     const M = this._m;
     const n = texts.length;
     if (n === 0) return [];
-    const strPtrs = texts.map((t) => {
-      const len = M.lengthBytesUTF8(t) + 1;
-      const p = M._malloc(len);
-      M.stringToUTF8(t, p, len);
+    const cleaned = Array.from(texts, clean);
+    const ptrs = [];
+    const alloc = (bytes) => {
+      const p = M._malloc(bytes);
+      if (!p) throw new Error("fasttextembed: out of memory");
+      ptrs.push(p);
       return p;
-    });
-    const arr = M._malloc(n * 4);
-    strPtrs.forEach((p, i) => M.setValue(arr + i * 4, p, "i32"));
-    const out = M._malloc(n * DIM * 4);
-    const rc = M.ccall("fte_embed_batch", "number",
-      ["number", "number", "number", "number", "number"], [this._h, arr, n, out, 0]);
-    const res = [];
-    if (rc === 0)
-      for (let i = 0; i < n; i++) {
-        const row = new Array(DIM);
-        for (let d = 0; d < DIM; d++) row[d] = M.getValue(out + (i * DIM + d) * 4, "float");
-        res.push(row);
-      }
-    strPtrs.forEach((p) => M._free(p));
-    M._free(arr);
-    M._free(out);
-    if (rc !== 0) throw new Error("fte_embed_batch failed: " + (ERRORS[rc] || rc));
-    return res;
+    };
+    try {
+      const arr = alloc(n * 4);
+      cleaned.forEach((t, i) => {
+        const len = M.lengthBytesUTF8(t) + 1;
+        const p = alloc(len);
+        M.stringToUTF8(t, p, len);
+        M.setValue(arr + i * 4, p, "i32");
+      });
+      const out = alloc(n * DIM * 4);
+      const rc = M.ccall("fte_embed_batch", "number",
+        ["number", "number", "number", "number", "number"], [this._h, arr, n, out, 0]);
+      if (rc !== 0) throw new Error("fte_embed_batch failed: " + (ERRORS[rc] || rc));
+      return Array.from({ length: n }, (_, i) =>
+        Array.from({ length: DIM }, (_, d) => M.getValue(out + (i * DIM + d) * 4, "float")));
+    } finally {
+      ptrs.forEach((p) => M._free(p));
+    }
   }
 
   free() {

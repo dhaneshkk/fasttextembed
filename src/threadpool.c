@@ -14,6 +14,7 @@ void fte_pool_parallel_for(fte_pool *p, int n, void (*body)(void *, int, int), v
 #else
 
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #if defined(__APPLE__)
@@ -28,13 +29,22 @@ void fte_pool_parallel_for(fte_pool *p, int n, void (*body)(void *, int, int), v
 #define CPU_RELAX() ((void)0)
 #endif
 
-/* Spin-then-block fork/join pool. Inside a document, dispatches are µs apart, so workers
- * that just finished a chunk are still in their spin window and pick up the next dispatch
- * with ~ns latency (no syscall). If the gap exceeds the spin window (idle between docs, or
- * a long serial section), they block on a condvar instead of busy-spinning — which is what
- * made an unbounded spin pool oversubscribe cores and blow up tail latency. */
+/* Spin-then-yield-then-block fork/join pool. Inside a document, dispatches are µs apart, so
+ * workers that just finished a chunk are usually still spinning and pick up the next dispatch
+ * with ~ns latency (no syscall). Every wait is bounded: after SPIN_LIMIT pauses a thread offers
+ * its core to others (sched_yield), and after YIELD_LIMIT yields it blocks on a condvar. With
+ * more threads than cores, an unbounded spin would keep the threads that still have work off
+ * the CPU, so nothing here may ever spin without limit. */
+#define SPIN_LIMIT  2000
+#define YIELD_LIMIT 64
 
-#define SPIN_LIMIT 20000   /* ~tens of µs of bounded spinning before blocking */
+/* One step of a bounded wait. Returns 1 while it is worth waiting on-CPU, 0 to block. */
+static int backoff(int *spins) {
+    int s = (*spins)++;
+    if (s < SPIN_LIMIT) { CPU_RELAX(); return 1; }
+    if (s < SPIN_LIMIT + YIELD_LIMIT) { sched_yield(); return 1; }
+    return 0;
+}
 
 struct fte_pool {
     pthread_t *threads;
@@ -52,7 +62,7 @@ struct fte_pool {
     atomic_ulong epoch;            /* bumped per dispatch */
     atomic_int next;               /* next chunk index (work-stealing) */
     atomic_int pending;            /* workers still draining */
-    atomic_int engaged;            /* inside begin/end: workers spin, never block */
+    unsigned long wake;            /* bumped by begin(): blocked workers resume spinning (under mu) */
     atomic_int stop;
 };
 
@@ -83,12 +93,10 @@ static void *worker(void *v) {
         for (;;) {                 /* acquire next dispatch: spin, then block */
             if (atomic_load_explicit(&p->stop, memory_order_acquire)) return NULL;
             if (atomic_load_explicit(&p->epoch, memory_order_acquire) != last) break;
-            /* engaged (inside a ParallelSection): stay hot, never block — the next
-             * loop's dispatch arrives within µs, so we catch it without a syscall. */
-            if (atomic_load_explicit(&p->engaged, memory_order_acquire)) { CPU_RELAX(); continue; }
-            if (++spins < SPIN_LIMIT) { CPU_RELAX(); continue; }
+            if (backoff(&spins)) continue;
             pthread_mutex_lock(&p->mu);
-            while (!atomic_load(&p->stop) && !atomic_load(&p->engaged) &&
+            unsigned long wake = p->wake;
+            while (!atomic_load(&p->stop) && p->wake == wake &&
                    atomic_load_explicit(&p->epoch, memory_order_acquire) == last) {
                 p->nblocked++;
                 pthread_cond_wait(&p->cv_work, &p->mu);
@@ -115,12 +123,12 @@ fte_pool *fte_pool_create(int nthreads) {
     if (!p) return NULL;
     p->nworkers = nthreads - 1;
     p->threads = malloc((size_t)p->nworkers * sizeof(pthread_t));
+    if (!p->threads) { free(p); return NULL; }
     pthread_mutex_init(&p->mu, NULL);
     pthread_cond_init(&p->cv_work, NULL);
     pthread_cond_init(&p->cv_done, NULL);
     atomic_init(&p->epoch, 0);
     atomic_init(&p->pending, 0);
-    atomic_init(&p->engaged, 0);
     atomic_init(&p->stop, 0);
     atomic_init(&p->next, 0);
     set_qos();                     /* the caller participates too */
@@ -147,21 +155,17 @@ void fte_pool_destroy(fte_pool *p) {
 
 int  fte_pool_threads(const fte_pool *p) { return p ? p->nworkers + 1 : 1; }
 
-/* ParallelSection: keep workers hot (spinning, not blocking) across the many small
- * dependent loops of one forward pass, so per-loop dispatch costs ~0. Safe because the
- * pool is sized to the performance cores and threads carry P-core QoS — no oversubscription. */
+/* Wake blocked workers into their spin window just before a forward pass, so the first
+ * dispatches are cheap. Workers still block again if no work arrives in time. */
 void fte_pool_begin(fte_pool *p) {
     if (!p || p->nworkers == 0) return;
     pthread_mutex_lock(&p->mu);
-    atomic_store_explicit(&p->engaged, 1, memory_order_release);
-    pthread_cond_broadcast(&p->cv_work);   /* wake any blocked workers into the spin */
+    p->wake++;
+    if (p->nblocked > 0) pthread_cond_broadcast(&p->cv_work);
     pthread_mutex_unlock(&p->mu);
 }
 
-void fte_pool_end(fte_pool *p) {
-    if (!p || p->nworkers == 0) return;
-    atomic_store_explicit(&p->engaged, 0, memory_order_release);
-}
+void fte_pool_end(fte_pool *p) { (void)p; }   /* workers block by themselves */
 
 void fte_pool_parallel_for(fte_pool *p, int n,
                            void (*body)(void *, int, int), void *arg) {
@@ -190,7 +194,7 @@ void fte_pool_parallel_for(fte_pool *p, int n,
     /* wait for workers: spin, then block */
     int spins = 0;
     while (atomic_load_explicit(&p->pending, memory_order_acquire) > 0) {
-        if (++spins < SPIN_LIMIT) { CPU_RELAX(); continue; }
+        if (backoff(&spins)) continue;
         pthread_mutex_lock(&p->mu);
         p->main_waiting = 1;
         while (atomic_load_explicit(&p->pending, memory_order_acquire) > 0)

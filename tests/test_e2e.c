@@ -1,17 +1,19 @@
 #include "fte/fte.h"
 #include <math.h>
-#include <stdio.h>
-#include <stdlib.h>
+#include "test_util.h"
 #include <string.h>
 
 /* End-to-end parity gate: our output vs the reference (ONNX Runtime) golden vectors.
  * Pass if cosine and max-abs-diff are within the per-mode tolerances below. */
 int main(void) {
     fte_model *m;
-    if (fte_init("model.fte", "vocab.tsv", &m) != FTE_OK) { printf("SKIP e2e\n"); return 0; }
+    require_model();
+    fte_status st = fte_init("model.fte", "vocab.tsv", &m);
+    if (st != FTE_OK) { printf("FAIL init: %s\n", fte_strerror(st)); return 1; }
+    printf("isa=%s\n", fte_isa());
 
     FILE *meta = fopen("tests/data/golden_meta.txt", "r");
-    if (!meta) { printf("SKIP e2e (no golden)\n"); fte_free(m); return 0; }
+    if (!meta) { printf("FAIL no golden data\n"); fte_free(m); return 1; }
     int n, dim;
     if (fscanf(meta, "%d %d", &n, &dim) != 2) { fclose(meta); fte_free(m); return 1; }
     fclose(meta);
@@ -24,7 +26,7 @@ int main(void) {
 
     FILE *df = fopen("tests/data/golden_docs.txt", "r");
     char line[4096];
-    int idx = 0, fails = 0;
+    int idx = 0;
     while (idx < n && fgets(line, sizeof line, df)) {
         line[strcspn(line, "\n")] = 0;
         const char *text = strcmp(line, "~") == 0 ? "" : line;
@@ -61,8 +63,8 @@ int main(void) {
         idx++;
     }
     fclose(df);
+    CHECK(idx == n);
     free(gold);
     fte_free(m);
-    printf(fails ? "%d FAIL\n" : "OK\n", fails);
-    return fails ? 1 : 0;
+    return report();
 }

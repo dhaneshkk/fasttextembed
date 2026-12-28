@@ -31,21 +31,16 @@ fn main() {
     let mut b = cc::Build::new();
     b.files(&files).include(&include).include(&src).opt_level(3).flag("-ffp-contract=off");
 
-    // Host SIMD. NOTE: -march/-mcpu=native targets the BUILD machine; a crate published to
-    // crates.io should pin a baseline (e.g. x86-64-v3) or do runtime dispatch.
-    match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
-        Ok("x86_64") => { b.flag_if_supported("-march=native"); }
-        Ok("aarch64") => { b.flag_if_supported("-mcpu=native"); }
-        _ => {}
-    }
+    // No -march flags: the engine picks the best instruction set at run time.
     b.compile("fte");
+
+    // headers too: kernels_impl.h and unicode_tables.h hold real code
+    println!("cargo:rerun-if-changed={}", src.display());
+    println!("cargo:rerun-if-changed={}", include.display());
 
     // math + pthreads
     println!("cargo:rustc-link-lib=m");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
         println!("cargo:rustc-link-lib=pthread");
-    }
-    for f in &files {
-        println!("cargo:rerun-if-changed={}", f.display());
     }
 }

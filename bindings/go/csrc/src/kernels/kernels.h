@@ -3,46 +3,41 @@
 #include <stddef.h>
 #include "fp16.h"
 
-/* All row-major. */
+/* All matrices are row-major. "Packed" means 16-column panels (see pack.h):
+ *   Bp[nb*K*16 + k*16 + j] = B[k, nb*16 + j],  N a multiple of 16.
+ *
+ * Each kernel exists once per instruction set (kernels_impl.h). The best one this CPU
+ * supports is chosen at run time, so one portable binary is both fast and safe everywhere:
+ * no -march=native, and no illegal-instruction crash on a CPU older than the build host. */
+typedef struct {
+    const char *name;           /* "scalar", "avx2", "neon", "neon+fp16" */
+    int fp16_accum;             /* weight matmul accumulates in fp16 (A is converted first) */
 
-/* A:[M,K] B:[K,N] -> C:[M,N]  (B not transposed), all fp32. */
-void fte_matmul(const float *A, const float *B, float *C, int M, int K, int N);
+    /* C[M,N] = A[M,K] * B, B packed fp16, output panels [nb0,nb1) only.
+     * A is fp32, or fp16 (via f2h) when fp16_accum is set. */
+    void (*matmul)(const void *A, const fte_f16 *Bp, float *C, int M, int K, int N, int nb0, int nb1);
+    /* C[M,N] = A[M,K] * B, B packed fp32; rows of A and C are lda/ldc apart. */
+    void (*matmul_f32)(const float *A, size_t lda, const float *Bp, float *C, size_t ldc,
+                       int M, int K, int N);
+    void (*h2f)(float *dst, const fte_f16 *src, size_t n);
+    void (*f2h)(fte_f16 *dst, const float *src, size_t n);  /* NULL unless fp16_accum */
 
-/* Same, but B is fp16 weights (widened to fp32 in-flight); fp32 accumulation.
- * Bit-identical to fte_matmul on the fp32-widened weights. NEON-accelerated on arm64. */
-void fte_matmul_f16w(const float *A, const fte_f16 *B, float *C, int M, int K, int N);
+    void (*add_bias)(float *C, const float *bias, int M, int N);          /* C[m,n] += bias[n] */
+    /* LayerNorm over D with gamma g, beta b (population variance), in place */
+    void (*layernorm)(float *X, const float *g, const float *b, int M, int D, float eps);
+    /* OUT = LayerNorm(X + skip + bias); OUT may alias skip */
+    void (*skip_layernorm)(const float *X, const float *skip, const float *bias,
+                           const float *g, const float *b, float *OUT, int M, int D, float eps);
+    void (*fastgelu)(float *X, const float *bias, int M, int D);          /* FastGelu(x + bias) */
+    /* softmax over each row's first `valid` entries, rest set to 0 */
+    void (*softmax)(float *X, int rows, int cols, int valid);
+} fte_kernels;
 
-/* B pre-packed into 16-column panels (see pack.h). Keeps a 16-wide C tile in NEON
- * registers across k; reads packed fp16 contiguously. Same k-order ⇒ bit-identical
- * to fte_matmul_f16w. N must be a multiple of 16. */
-void fte_matmul_f16w_packed(const float *A, const fte_f16 *Bp, float *C, int M, int K, int N);
+/* Best kernels for this CPU. Thread-safe. FTE_ISA=<name> forces a slower set (for tests);
+ * a set this CPU cannot run is never returned. */
+const fte_kernels *fte_kernels_get(void);
 
-/* Same, but only computes output column-panels [nb0,nb1) (each panel is 16 cols).
- * Used to split one matmul across threads — disjoint output, no races. */
-void fte_matmul_f16w_packed_range(const float *A, const fte_f16 *Bp, float *C,
-                                  int M, int K, int N, int nb0, int nb1);
-
-/* fp16-ACCUMULATE variant (matches ONNX Runtime MLAS HalfGemmKernelNeon): A is already
- * fp16, B is packed fp16, accumulation is fp16 (8-wide .8h FMA — 2x the fp32 kernel per
- * core). Output written as fp32. Panels [nb0,nb1). */
-void fte_matmul_f16_packed_range(const fte_f16 *A, const fte_f16 *Bp, float *C,
-                                 int M, int K, int N, int nb0, int nb1);
-
-/* C[m,n] += bias[n] */
-void fte_add_bias(float *C, const float *bias, int M, int N);
-
-/* in/out:[M,D]; LayerNorm over D with gamma,beta,eps (population variance) */
-void fte_layernorm(float *X, const float *gamma, const float *beta, int M, int D, float eps);
-
-/* OUT[M,D] = LayerNorm(X + skip + bias) over D, then * gamma + beta */
-void fte_skip_layernorm(const float *X, const float *skip, const float *bias,
-                        const float *gamma, const float *beta, float *OUT,
-                        int M, int D, float eps);
-
-/* in/out:[M,D]; FastGelu of (x + bias[d]) */
-void fte_fastgelu(float *X, const float *bias, int M, int D);
-
-/* in/out:[rows,cols]; softmax over each row's first `valid` entries, rest set to 0 */
-void fte_softmax_rows(float *X, int rows, int cols, int valid);
+/* i-th set this CPU can run, slowest first; NULL past the end. For tests. */
+const fte_kernels *fte_kernels_at(int i);
 
 #endif
